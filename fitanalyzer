@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""
+FIT Run Analyzer
+- Reads a .fit file
+- Outputs summary stats
+- Outputs mile (or km) splits
+- Writes a CSV of samples (optional)
+
+Install:
+  pip install fitparse pandas numpy
+
+Usage:
+  python fit_analyze.py /path/to/activity.fit --unit mile
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from typing import Optional, Dict, Any, List
+
+import numpy as np
+import pandas as pd
+from fitparse import FitFile
+
+
+M_PER_MI = 1609.344
+M_PER_KM = 1000.0
+
+
+@dataclass
+class Summary:
+    start_time: Optional[pd.Timestamp]
+    end_time: Optional[pd.Timestamp]
+    duration_s: float
+    distance_m: float
+    pace_s_per_unit: float
+    avg_hr: Optional[float]
+    max_hr: Optional[float]
+    avg_power: Optional[float]
+    max_power: Optional[float]
+    avg_cadence: Optional[float]
+    max_cadence: Optional[float]
+    ascent_m: Optional[float]
+    descent_m: Optional[float]
+    avg_temp_c: Optional[float]
+
+
+def _to_ts(val) -> Optional[pd.Timestamp]:
+    if val is None:
+        return None
+    try:
+        return pd.to_datetime(val)
+    except Exception:
+        return None
+
+
+def read_fit_to_df(path: str) -> pd.DataFrame:
+    fit = FitFile(path)
+
+    rows: List[Dict[str, Any]] = []
+    for msg in fit.get_messages("record"):
+        d: Dict[str, Any] = {}
+        for f in msg:
+            d[f.name] = f.value
+        rows.append(d)
+
+    if not rows:
+        raise ValueError("No 'record' messages found in FIT file.")
+
+    df = pd.DataFrame(rows)
+
+    # Normalize common fields
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(df["timestamp"])
+        df = df.sort_values("timestamp")
+
+    # Convert positions if present (semicircles -> degrees)
+    # Not always present; ignore if missing.
+    for col in ("position_lat", "position_long"):
+        if col in df.columns:
+            df[col] = df[col].astype("float64") * (180.0 / 2**31)
+
+    # Ensure numeric where possible
+    numeric_cols = [
+        "distance", "speed", "heart_rate", "power", "cadence",
+        "altitude", "temperature", "enhanced_speed", "enhanced_altitude",
+        "vertical_oscillation", "vertical_ratio", "stance_time",
+        "stance_time_balance", "step_length"
+    ]
+    for c in numeric_cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+
+    # Prefer "enhanced_" when available
+    if "enhanced_speed" in df.columns and df["enhanced_speed"].notna().any():
+        df["speed_m_s"] = df["enhanced_speed"]
+    elif "speed" in df.columns:
+        df["speed_m_s"] = df["speed"]
+
+    if "enhanced_altitude" in df.columns and df["enhanced_altitude"].notna().any():
+        df["alt_m"] = df["enhanced_altitude"]
+    elif "altitude" in df.columns:
+        df["alt_m"] = df["altitude"]
+
+    if "distance" in df.columns:
+        df["dist_m"] = df["distance"]
+
+    return df
+
+
+def compute_summary(df: pd.DataFrame, unit: str = "mile") -> Summary:
+    unit_m = M_PER_MI if unit == "mile" else M_PER_KM
+
+    start_time = _to_ts(df["timestamp"].iloc[0]) if "timestamp" in df.columns else None
+    end_time = _to_ts(df["timestamp"].iloc[-1]) if "timestamp" in df.columns else None
+
+    # Duration
+    if "timestamp" in df.columns:
+        duration_s = (df["timestamp"].iloc[-1] - df["timestamp"].iloc[0]).total_seconds()
+        duration_s = float(max(duration_s, 0.0))
+    else:
+        duration_s = float(len(df))
+
+    # Distance
+    distance_m = float(df["dist_m"].iloc[-1]) if "dist_m" in df.columns and df["dist_m"].notna().any() else float("nan")
+
+    # Pace (sec per unit)
+    if np.isfinite(distance_m) and distance_m > 0:
+        pace_s_per_unit = duration_s / (distance_m / unit_m)
+    else:
+        pace_s_per_unit = float("nan")
+
+    def avg(col: str) -> Optional[float]:
+        if col in df.columns and df[col].notna().any():
+            return float(df[col].mean())
+        return None
+
+    def mx(col: str) -> Optional[float]:
+        if col in df.columns and df[col].notna().any():
+            return float(df[col].max())
+        return None
+
+    # Elevation gain/loss (simple diff sum; good enough for run summaries)
+    ascent_m = descent_m = None
+    if "alt_m" in df.columns and df["alt_m"].notna().any():
+        alt = df["alt_m"].astype("float64").to_numpy()
+        dalt = np.diff(alt)
+        ascent_m = float(np.sum(dalt[dalt > 0]))
+        descent_m = float(np.sum(-dalt[dalt < 0]))
+
+    avg_temp_c = avg("temperature")
+
+    return Summary(
+        start_time=start_time,
+        end_time=end_time,
+        duration_s=duration_s,
+        distance_m=distance_m,
+        pace_s_per_unit=pace_s_per_unit,
+        avg_hr=avg("heart_rate"),
+        max_hr=mx("heart_rate"),
+        avg_power=avg("power"),
+        max_power=mx("power"),
+        avg_cadence=avg("cadence"),
+        max_cadence=mx("cadence"),
+        ascent_m=ascent_m,
+        descent_m=descent_m,
+        avg_temp_c=avg_temp_c,
+    )
+
+
+def splits(df: pd.DataFrame, unit: str = "mile") -> pd.DataFrame:
+    if "timestamp" not in df.columns or "dist_m" not in df.columns:
+        raise ValueError("Need timestamp + distance to compute splits.")
+
+    unit_m = M_PER_MI if unit == "mile" else M_PER_KM
+
+    # Create split index based on distance
+    dist = df["dist_m"].astype("float64").to_numpy()
+    t = df["timestamp"].to_numpy()
+
+    # Determine total completed splits
+    total_units = dist[-1] / unit_m
+    n_splits = int(np.floor(total_units))
+    if n_splits <= 0:
+        return pd.DataFrame()
+
+    out = []
+    for i in range(1, n_splits + 1):
+        target = i * unit_m
+        idx = np.searchsorted(dist, target)
+        idx = min(idx, len(dist) - 1)
+
+        # split window: previous target to current target
+        prev_target = (i - 1) * unit_m
+        idx0 = np.searchsorted(dist, prev_target)
+        idx0 = min(idx0, len(dist) - 1)
+
+        t0 = pd.to_datetime(t[idx0])
+        t1 = pd.to_datetime(t[idx])
+        dt = (t1 - t0).total_seconds()
+
+        # Averages over the interval
+        seg = df.iloc[idx0:idx + 1]
+        row = {
+            "split": i,
+            "duration_s": dt,
+            "pace_s_per_unit": dt,  # one unit each split
+            "avg_hr": seg["heart_rate"].mean() if "heart_rate" in seg.columns else np.nan,
+            "avg_power": seg["power"].mean() if "power" in seg.columns else np.nan,
+            "avg_cadence": seg["cadence"].mean() if "cadence" in seg.columns else np.nan,
+        }
+        out.append(row)
+
+    s = pd.DataFrame(out)
+    return s
+
+
+def fmt_pace(seconds_per_unit: float) -> str:
+    if not np.isfinite(seconds_per_unit):
+        return "n/a"
+    s = int(round(seconds_per_unit))
+    m, s = divmod(s, 60)
+    return f"{m}:{s:02d}"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("fit_path", help="Path to .fit file")
+    ap.add_argument("--unit", choices=["mile", "km"], default="mile", help="Split unit")
+    ap.add_argument("--csv", default=None, help="Optional output CSV path for record samples")
+    args = ap.parse_args()
+
+    df = read_fit_to_df(args.fit_path)
+    summ = compute_summary(df, unit=args.unit)
+
+    unit_label = "mi" if args.unit == "mile" else "km"
+    dist_units = summ.distance_m / (M_PER_MI if args.unit == "mile" else M_PER_KM) if np.isfinite(summ.distance_m) else float("nan")
+
+    print("\n=== SUMMARY ===")
+    print(f"Start: {summ.start_time}")
+    print(f"End:   {summ.end_time}")
+    print(f"Time:  {int(summ.duration_s//60)}:{int(summ.duration_s%60):02d}")
+    print(f"Dist:  {dist_units:.2f} {unit_label}")
+    print(f"Pace:  {fmt_pace(summ.pace_s_per_unit)}/{unit_label}")
+    if summ.avg_hr is not None:
+        print(f"HR:    {summ.avg_hr:.0f} avg, {summ.max_hr:.0f} max")
+    if summ.avg_power is not None:
+        print(f"Power: {summ.avg_power:.0f}W avg, {summ.max_power:.0f}W max")
+    if summ.avg_cadence is not None:
+        print(f"Cad:   {summ.avg_cadence:.0f} avg, {summ.max_cadence:.0f} max")
+    if summ.ascent_m is not None:
+        print(f"Elev:  +{summ.ascent_m:.0f}m / -{summ.descent_m:.0f}m")
+    if summ.avg_temp_c is not None:
+        print(f"Temp:  {summ.avg_temp_c:.0f}°C avg")
+
+    sp = splits(df, unit=args.unit)
+    if not sp.empty:
+        print("\n=== SPLITS ===")
+        sp["pace"] = sp["pace_s_per_unit"].apply(fmt_pace)
+        show = sp[["split", "pace", "avg_hr", "avg_power", "avg_cadence"]].copy()
+        print(show.to_string(index=False, formatters={
+            "avg_hr": lambda x: f"{x:.0f}" if np.isfinite(x) else "n/a",
+            "avg_power": lambda x: f"{x:.0f}" if np.isfinite(x) else "n/a",
+            "avg_cadence": lambda x: f"{x:.0f}" if np.isfinite(x) else "n/a",
+        }))
+
+    if args.csv:
+        df.to_csv(args.csv, index=False)
+        print(f"\nWrote samples CSV: {args.csv}")
+
+if __name__ == "__main__":
+    main()
